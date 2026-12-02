@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Smart Water Buoy · Satellite</title>
+<link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@400;600&display=swap" rel="stylesheet">
+<style>
+  :root { --ink:#0F2A3A; --muted:#5A7180; --teal:#0A7C80; --bg:#F3F8F7; --card:#FBFDFC; --line:#D5E4E2; --orange:#B4520F; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:'IBM Plex Sans Thai', Tahoma, sans-serif; color:var(--ink); background:var(--bg); }
+  header { display:flex; align-items:center; justify-content:space-between; padding:12px 20px; background:var(--ink); color:#F3F8F7; }
+  header h1 { font-size:18px; margin:0; }
+  header small { color:#9AD6D1; }
+  .wrap { display:grid; grid-template-columns:360px 1fr; height:calc(100vh - 52px); }
+  aside { border-right:1px solid var(--line); overflow:auto; padding:16px; background:var(--card); }
+  main { display:grid; grid-template-rows:1fr 260px; min-width:0; }
+  #map { width:100%; height:100%; }
+  #chart { width:100%; height:100%; background:var(--card); border-top:1px solid var(--line); }
+  button { font:inherit; border:0; border-radius:8px; padding:8px 14px; cursor:pointer; }
+  .primary { background:var(--teal); color:#fff; width:100%; }
+  .primary:disabled { opacity:.6; cursor:wait; }
+  .seg { display:flex; gap:6px; margin:12px 0; }
+  .seg button { flex:1; background:#E4EFEE; color:var(--ink); }
+  .seg button.on { background:var(--ink); color:#fff; }
+  #status { font-size:13px; color:var(--muted); margin:8px 0 12px; min-height:18px; }
+  .scene { border:1px solid var(--line); border-radius:10px; padding:10px 12px; margin-bottom:8px; cursor:pointer; background:#fff; }
+  .scene:hover { border-color:var(--teal); }
+  .scene.on { border:2px solid var(--teal); }
+  .scene .d { font-weight:600; }
+  .scene .m { font-size:13px; color:var(--muted); }
+  .tag { display:inline-block; font-size:12px; padding:1px 8px; border-radius:99px; background:#E4EFEE; margin-right:4px; }
+  .tag.bad { background:#FBE3D0; color:var(--orange); }
+  .legend { font-size:12px; color:var(--muted); margin-top:4px; }
+  .bar { height:10px; border-radius:5px; background:linear-gradient(90deg,#2c7bb6,#abd9e9,#ffffbf,#fdae61,#a6611a); margin:4px 0; }
+  .note { font-size:12px; background:#FBEFE5; color:#6B3410; border-radius:8px; padding:8px 10px; margin-top:12px; }
+  @media (max-width: 800px) { .wrap { grid-template-columns:1fr; height:auto; } main { height:80vh; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Smart Water Buoy · Sentinel-2 <small id="aoiname"></small></h1>
+  <small id="updated">–</small>
+</header>
+<div class="wrap">
+  <aside>
+    <button class="primary" id="refresh">ดึงข้อมูลใหม่จาก Earth Engine</button>
+    <div id="status"></div>
+    <div class="seg">
+      <button data-kind="ndti" class="on">ดัชนีความขุ่น (NDTI)</button>
+      <button data-kind="truecolor">สีจริง</button>
+    </div>
+    <div class="legend"><div class="bar"></div><div style="display:flex;justify-content:space-between"><span>ใส (−0.2)</span><span>ขุ่น (0.3)</span></div></div>
+    <div class="note">NDTI เป็นดัชนีจากแสง ยังไม่ใช่ค่า NTU — จะเป็น NTU ได้หลังเทรน Random Forest กับค่าที่ทุ่นวัดจริง</div>
+    <h3 style="font-size:15px;margin:16px 0 8px">ภาพดาวเทียม (ใหม่สุดก่อน)</h3>
+    <div id="list"></div>
+  </aside>
+  <main>
+    <div id="map"></div>
+    <div id="chart"></div>
+  </main>
+</div>
+<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"></script>
+<script>
+const state = { store: null, kind: 'ndti', selected: null };
+const $ = (id) => document.getElementById(id);
+const status = (t) => { $('status').textContent = t; };
+
+const map = new maplibregl.Map({
+  container: 'map',
+  style: {
+    version: 8,
+    sources: { osm: { type: 'raster', tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'], tileSize: 256,
+                      attribution: '© OpenStreetMap contributors' } },
+    layers: [{ id: 'osm', type: 'raster', source: 'osm' }]
+  },
+  center: [99.88226, 8.638917], zoom: 16
+});
+map.addControl(new maplibregl.NavigationControl(), 'top-right');
+const chart = echarts.init($('chart'));
+window.addEventListener('resize', () => chart.resize());
+
+function corners(b) { return [[b[0], b[3]], [b[2], b[3]], [b[2], b[1]], [b[0], b[1]]]; }
+
+function drawAoi() {
+  const b = state.store.aoi_bbox;
+  const ring = [...corners(b), corners(b)[0]];
+  const data = { type: 'Feature', geometry: { type: 'Polygon', coordinates: [ring] } };
+  if (map.getSource('aoi')) { map.getSource('aoi').setData(data); }
+  else {
+    map.addSource('aoi', { type: 'geojson', data });
+    map.addLayer({ id: 'aoi', type: 'line', source: 'aoi', paint: { 'line-color': '#0F2A3A', 'line-width': 1.5, 'line-dasharray': [3, 2] } });
+  }
+  map.fitBounds([[b[0], b[1]], [b[2], b[3]]], { padding: 40, duration: 0 });
+  const { lon, lat } = state.store.buoy;
+  if (!state.marker) {
+    const el = document.createElement('div');
+    el.style.cssText = 'width:16px;height:16px;border-radius:50%;background:#D9661F;border:3px solid #fff;box-shadow:0 0 0 2px #D9661F';
+    state.marker = new maplibregl.Marker({ element: el }).setLngLat([lon, lat])
+      .setPopup(new maplibregl.Popup({ offset: 12 }).setText('ตำแหน่งทุ่น')).addTo(map);
+  } else { state.marker.setLngLat([lon, lat]); }
+}
+
+function showOverlay(url) {
+  const coordinates = corners(state.store.aoi_bbox);
+  if (map.getSource('ov')) { map.getSource('ov').updateImage({ url, coordinates }); }
+  else {
+    map.addSource('ov', { type: 'image', url, coordinates });
+    map.addLayer({ id: 'ov', type: 'raster', source: 'ov', paint: { 'raster-opacity': 0.85 } }, 'aoi');
+  }
+}
+
+async function selectScene(s) {
+  state.selected = s;
+  renderList();
+  const cached = s.overlays && s.overlays[state.kind];
+  if (cached) { showOverlay(cached); status(`แสดงภาพ ${s.datetime}`); return; }
+  status('กำลังสร้างภาพจาก Earth Engine…');
+  const r = await fetch(`/api/satellite/overlay/${s.image_id}?kind=${state.kind}`);
+  const j = await r.json();
+  if (!r.ok) { status(j.detail || 'สร้างภาพไม่สำเร็จ'); return; }
+  s.overlays = { ...(s.overlays || {}), [state.kind]: j.url };
+  showOverlay(j.url);
+  status(`แสดงภาพ ${s.datetime}`);
+}
+
+function renderList() {
+  const el = $('list');
+  const scenes = state.store.scenes || [];
+  if (!scenes.length) { el.innerHTML = '<div class="m">ยังไม่มีข้อมูล กดปุ่มด้านบนเพื่อดึงจาก Earth Engine</div>'; return; }
+  el.innerHTML = '';
+  for (const s of scenes) {
+    const div = document.createElement('div');
+    div.className = 'scene' + (state.selected && state.selected.image_id === s.image_id ? ' on' : '');
+    const clear = Math.round(s.clear_frac * 100);
+    const ndti = s.buoy && s.buoy.NDTI != null ? s.buoy.NDTI.toFixed(3) : '–';
+    div.innerHTML = `<div class="d">${s.datetime.replace('T', ' ')}</div>
+      <div class="m"><span class="tag ${clear < 30 ? 'bad' : ''}">โปร่ง ${clear}%</span>
+      <span class="tag">เมฆทั้งแผ่น ${s.cloud_pct}%</span></div>
+      <div class="m">NDTI ที่ทุ่น: ${ndti} · พิกเซลน้ำ ${s.water_px.toLocaleString()}</div>`;
+    div.onclick = () => selectScene(s);
+    el.appendChild(div);
+  }
+}
+
+function renderChart() {
+  const rows = (state.store.scenes || []).filter(s => s.buoy_has_data).slice().reverse();
+  chart.setOption({
+    title: { text: 'ค่าดัชนีที่ตำแหน่งทุ่น (ภาพที่ไม่มีเมฆ)', left: 12, top: 8, textStyle: { fontSize: 14, fontFamily: 'IBM Plex Sans Thai' } },
+    tooltip: { trigger: 'axis' },
+    legend: { top: 8, right: 12 },
+    grid: { left: 56, right: 56, top: 48, bottom: 32 },
+    xAxis: { type: 'category', data: rows.map(r => r.datetime.slice(0, 10)) },
+    yAxis: [{ type: 'value', name: 'NDTI / NDCI' }, { type: 'value', name: 'B8A/B3' }],
+    series: [
+      { name: 'NDTI', type: 'line', data: rows.map(r => r.buoy.NDTI), color: '#0A7C80' },
+      { name: 'NDCI', type: 'line', data: rows.map(r => r.buoy.NDCI), color: '#2D6CA2' },
+      { name: 'B8A/B3', type: 'line', yAxisIndex: 1, data: rows.map(r => r.buoy.B8A_B3), color: '#D9661F', lineStyle: { type: 'dashed' } }
+    ]
+  }, true);
+}
+
+async function load() {
+  const r = await fetch('/api/satellite/scenes');
+  state.store = await r.json();
+  document.title = `${state.store.aoi_name} · Sentinel-2`;
+  $('aoiname').textContent = state.store.aoi_name || '';
+  $('updated').textContent = state.store.updated_at ? `อัปเดต ${state.store.updated_at.replace('T', ' ')}` : 'ยังไม่เคยดึงข้อมูล';
+  const go = () => {
+    drawAoi(); renderList(); renderChart();
+    const first = (state.store.scenes || []).find(s => s.overlays && s.overlays[state.kind]);
+    if (first) selectScene(first);
+  };
+  map.loaded() ? go() : map.once('load', go);
+}
+
+$('refresh').onclick = async () => {
+  $('refresh').disabled = true;
+  status('กำลังดึงข้อมูลจาก Earth Engine… (อาจใช้เวลา 1–3 นาที)');
+  try {
+    const r = await fetch('/api/satellite/refresh', { method: 'POST' });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.detail || 'ดึงข้อมูลไม่สำเร็จ');
+    status(`เสร็จ: ได้ ${j.fetched} ภาพ, สร้างภาพซ้อนแผนที่ใหม่ ${j.new_overlays} ภาพ`);
+    await load();
+  } catch (e) { status(e.message); }
+  finally { $('refresh').disabled = false; }
+};
+
+document.querySelectorAll('.seg button').forEach(b => b.onclick = () => {
+  document.querySelectorAll('.seg button').forEach(x => x.classList.toggle('on', x === b));
+  state.kind = b.dataset.kind;
+  if (state.selected) selectScene(state.selected);
+});
+
+load();
+</script>
+</body>
+</html>

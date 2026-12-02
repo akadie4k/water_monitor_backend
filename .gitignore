@@ -1,0 +1,20 @@
+# ---- ความลับ: ห้ามขึ้น git ----
+.env
+.env.*
+!.env.example
+keys/
+*.json.key
+*service-account*.json
+*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].json
+
+# ---- สร้างใหม่ได้ ----
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# ---- ข้อมูลที่ดึงจาก GEE (ดึงใหม่ได้ด้วย fetch_once) ----
+data/*
+!data/overlays/
+data/overlays/*
+!data/overlays/.keep
