@@ -37,6 +37,8 @@ def main():
         print(f"  ภาพทั้งหมด {len(scenes)}  ตั้งแต่ {r['first']}")
         print(f"  ฟ้าโปร่งเหนือสระ >= {config.MIN_CLEAR_FRAC:.0%}: {len(clear)}")
         print(f"  มีค่าที่จุดทุ่น: {len(at_buoy)}")
+        ls = store.get("landsat", [])
+        print(f"  Landsat 8/9: {len(ls)} ภาพ · มีอุณหภูมิที่จุดทุ่น {sum(1 for x in ls if x.get('has_data'))}")
     print("\nเสร็จแล้ว รีเฟรชหน้าเว็บได้เลย (ไม่ต้องรีสตาร์ท uvicorn)")
 
 

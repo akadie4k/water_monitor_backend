@@ -22,7 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import config, estimates, gee_client
+from . import config, estimates, gee_client, sensors
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("app")
@@ -97,11 +97,64 @@ def scenes(site: config.Site) -> dict:
     store["aoi_name"] = config.aoi_name(site)
     store["aoi_key"] = config.aoi_key(site)
     store.setdefault("buoy", {"lon": site.buoy_lon, "lat": site.buoy_lat})
+    cal = sensors.load_calibration(site)
+    store["calibration"] = sensors.summary(site)
+    ls_all = store.get("landsat", [])
+    store["landsat_summary"] = {
+        "total": len(ls_all),
+        "with_data": sum(1 for x in ls_all if sensors.landsat_qc(x) is None),
+        "first": ls_all[-1]["datetime"] if ls_all else None,
+        "max_days": sensors.LANDSAT_MAX_DAYS,
+    }
+    store.pop("landsat", None)  # รายการเต็มดูได้ที่ /satellite/landsat
     for s in store.get("scenes", []):
+        ls = sensors.nearest_landsat(s, ls_all)
+        s["sensors"] = sensors.estimate(site, s, cal, landsat=ls)  # ค่าประมาณเซนเซอร์ 5 ตัว
         # ลิงก์ภาพที่สร้างจากขอบเขตเก่าไม่ส่งไป หน้าเว็บจะขอสร้างใหม่เอง
         s["overlays"] = gee_client.valid_overlays(site, s.get("overlays"))
         estimates.add_to_scene(s)  # ค่าประมาณ FNU / µg/L (คำนวณใหม่ทุกครั้ง ข้อมูลเก่าก็ได้ด้วย)
     return store
+
+
+def landsat_scenes(site: config.Site) -> list[dict]:
+    store = gee_client.load_store(site)
+    cal = sensors.load_calibration(site)
+    s2 = [x for x in store.get("scenes", []) if x.get("buoy_has_data")]
+    out = []
+    for x in store.get("landsat", []):
+        x = {**x, "image_id": gee_client.clean_landsat_id(x["image_id"])}
+        near = min(s2, key=lambda y: abs(y["time_ms"] - x["time_ms"]), default=None)
+        days = None if near is None else abs(near["time_ms"] - x["time_ms"]) / 86_400_000
+        base = near if near is not None and days <= sensors.LANDSAT_MAX_DAYS else {
+            "datetime": x["datetime"], "time_ms": x["time_ms"], "buoy_has_data": False, "buoy": {}}
+        qc = sensors.landsat_qc(x)
+        match = None
+        if qc is None:
+            match = {"temp_c": x["temp_c"], "date": x["datetime"], "days_apart": 0,
+                     "spacecraft": x.get("spacecraft"), "unc_k": x.get("temp_unc_k"), "image_id": x["image_id"]}
+        est = sensors.estimate(site, base, cal, landsat=match)
+        if base is near:
+            est["turbidity"]["s2"] = {"date": near["datetime"], "days_apart": round(days, 1), "image_id": near["image_id"]}
+        else:
+            est["turbidity"].update(needs="cloud", note=f"ไม่มีภาพ Sentinel-2 ที่เห็นจุดทุ่นภายใน ±{sensors.LANDSAT_MAX_DAYS} วัน")
+        if qc:
+            est["temp"].update(needs="cloud", note=qc)
+        out.append({
+            "source": "landsat",
+            "image_id": x["image_id"],
+            "datetime": x["datetime"],
+            "time_ms": x["time_ms"],
+            "cloud_pct": x.get("cloud_cover", 0),
+            "tile": x.get("spacecraft") or "Landsat",
+            "clear_frac": x.get("clear_frac", 1.0 if x.get("has_data") else 0.0),
+            "water_px": x.get("n_px", 0),
+            "buoy": {"TEMP": x.get("temp_c"), "TEMP_POND": x.get("pond_median_c"), "TEMP_UNC": x.get("temp_unc_k")},
+            "buoy_has_data": qc is None,
+            "qc_note": qc,
+            "sensors": est,
+            "overlays": {},
+        })
+    return out
 
 
 def refresh(site: config.Site) -> dict:
@@ -145,7 +198,7 @@ def aoi(site: config.Site) -> dict:
     }
 
 
-KIND = Query("ndti", pattern="^(ndti|ndci|turb|chla|truecolor)$")
+KIND = Query("ndti", pattern="^(ndti|ndci|turb|chla|truecolor|lst)$")
 SITE = Path(..., pattern=config.SITE_PATTERN, description="ชื่อพื้นที่: " + " / ".join(config.SITES))
 
 router = APIRouter(prefix="/api/{site}")
@@ -174,6 +227,19 @@ def r_refresh(site: str = SITE):
 @router.get("/satellite/overlay/{image_id}")
 def r_overlay(image_id: str, site: str = SITE, kind: str = KIND):
     return overlay(config.get_site(site), image_id, kind)
+
+
+@router.get("/satellite/calibration")
+def r_calibration(site: str = SITE):
+    """สถานะการปรับเทียบดาวเทียมกับทุ่น: จำนวนคู่ข้อมูล, a/b, RMSE/MAE/R²"""
+    return sensors.summary(config.get_site(site))
+
+
+@router.get("/satellite/landsat")
+def r_landsat(site: str = SITE):
+    """ภาพ Landsat 8/9 ในรูปแบบเดียวกับ scenes (เลือกดูบนแถบวันที่ได้)
+    buoy.TEMP = อุณหภูมิผิวน้ำที่จุดทุ่น (°C) · sensors: อุณหภูมิ/DO อิ่มตัวจากภาพนี้ + ความขุ่นจาก Sentinel-2 ที่ใกล้ที่สุด"""
+    return landsat_scenes(config.get_site(site))
 
 
 @router.get("/satellite/timeseries")

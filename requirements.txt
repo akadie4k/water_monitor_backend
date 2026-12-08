@@ -4,3 +4,7 @@ earthengine-api>=1.0
 requests>=2.31
 python-dotenv>=1.0
 apscheduler>=3.10,<4
+
+# ไม่บังคับ: ใช้กับ scripts/calibrate.py (Random Forest สำหรับ DO / pH / TDS)
+# scikit-learn>=1.4
+# joblib>=1.3

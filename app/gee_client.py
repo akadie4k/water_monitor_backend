@@ -31,6 +31,10 @@ BANDS = ["B2", "B3", "B4", "B5", "B8", "B8A", "B11"]
 INDICES = ["NDWI", "NDTI", "NDCI", "B8A_B3"]
 IMAGE_ID_RE = re.compile(r"^[0-9A-Z_]{10,80}$")
 
+VIS_LST = {"bands": ["TEMP"], "min": 24.0, "max": 36.0,
+           "palette": ["2c7bb6", "abd9e9", "ffffbf", "fdae61", "d7191c"]}
+LANDSAT_KINDS = ("lst", "truecolor")
+
 VIS = {
     "truecolor": {"bands": ["B4", "B3", "B2"], "min": 0.0, "max": 0.25},
     "ndti": {
@@ -212,6 +216,122 @@ def fetch_range(site: config.Site, start: str, end: str) -> list[dict]:
     return out
 
 
+# ---------- Landsat 8/9: อุณหภูมิผิวน้ำ (Sentinel-2 ไม่มีแบนด์ความร้อน) ----------
+# USGS Landsat Collection 2 Level-2:
+#   ST_B10 → K = DN × 0.00341802 + 149.0 → °C = K − 273.15
+#   SR_Bx  → ρ = DN × 0.0000275 − 0.2 (ใช้ทำหน้ากากน้ำ NDWI = (B3 − B5)/(B3 + B5))
+#   QA_PIXEL บิต 1 dilated cloud, 2 cirrus, 3 cloud, 4 cloud shadow → ตัดทิ้ง
+#   ST_QA = ความไม่แน่นอนของอุณหภูมิ (K × 0.01)
+LANDSAT_COLLECTIONS = ["LANDSAT/LC08/C02/T1_L2", "LANDSAT/LC09/C02/T1_L2"]
+LANDSAT_FIRST_DATE = "2013-03-18"
+LANDSAT_BUFFER_M = 45  # ≈ 3×3 พิกเซล 30 ม. รอบทุ่น (แบนด์ความร้อนจริงหยาบ 100 ม.)
+
+
+LANDSAT_ID_RE = re.compile(r"^LC0[89]_\d{6}_\d{8}$")
+LANDSAT_TRUECOLOR = {"bands": ["SR_B4", "SR_B3", "SR_B2"], "min": 0.0, "max": 0.25}
+
+
+def clean_landsat_id(image_id: str) -> str:
+    """ข้อมูลรุ่นแรกใช้ merge() ทำให้ system:index มีคำนำหน้า 1_ / 2_ — ตัดทิ้ง"""
+    return re.sub(r"^\d+_(?=LC0)", "", image_id or "")
+
+
+def is_landsat_id(image_id: str) -> bool:
+    return bool(LANDSAT_ID_RE.match(image_id or ""))
+
+
+def landsat_collection(collection: str, start: str, end: str, region: ee.Geometry) -> ee.ImageCollection:
+    return (ee.ImageCollection(collection).filterBounds(region).filterDate(start, end)
+            .filter(ee.Filter.lt("CLOUD_COVER", config.MAX_SCENE_CLOUD)))
+
+
+def _landsat_by_id(image_id: str) -> ee.Image:
+    if not is_landsat_id(image_id):
+        raise ValueError("image_id ของ Landsat ไม่ถูกต้อง")
+    return ee.Image(f"LANDSAT/{image_id[:4]}/C02/T1_L2/{image_id}")
+
+
+def landsat_prepare(img: ee.Image, region: ee.Geometry) -> ee.Image:
+    qa = img.select("QA_PIXEL")
+    cloudy = qa.bitwiseAnd(0b11110).neq(0)  # บิต 1–4
+    sr = img.select(["SR_B3", "SR_B5"]).multiply(0.0000275).add(-0.2)
+    ndwi = sr.normalizedDifference(["SR_B3", "SR_B5"]).rename("NDWI")
+    temp = img.select("ST_B10").multiply(0.00341802).add(149.0).subtract(273.15).rename("TEMP")
+    unc = img.select("ST_QA").multiply(0.01).rename("TEMP_UNC")
+    water = ndwi.gt(config.NDWI_MIN).And(cloudy.Not())
+    return temp.addBands([unc, ndwi]).updateMask(water).clip(region)
+
+
+def fetch_landsat(site: config.Site, start: str, end: str, limit: int = 200) -> list[dict]:
+    out: list[dict] = []
+    for c in LANDSAT_COLLECTIONS:
+        out += _fetch_landsat_one(site, c, start, end, limit)
+    return sorted(out, key=lambda x: x["time_ms"], reverse=True)
+
+
+def _fetch_landsat_one(site: config.Site, collection: str, start: str, end: str, limit: int) -> list[dict]:
+    region = aoi(site)
+    point = buoy_point(site).buffer(LANDSAT_BUFFER_M)
+
+    def to_feature(img):
+        img = ee.Image(img)
+        prep = landsat_prepare(img, region)
+        clear = img.select("QA_PIXEL").bitwiseAnd(0b11110).eq(0).rename("CLEAR")
+        clear_frac = clear.reduceRegion(reducer=ee.Reducer.mean(), geometry=region, scale=30, maxPixels=1e8).get("CLEAR")
+        at = prep.select(["TEMP", "TEMP_UNC"]).reduceRegion(
+            reducer=ee.Reducer.mean().combine(ee.Reducer.count(), sharedInputs=True),
+            geometry=point, scale=30, maxPixels=1e6)
+        pond = prep.select("TEMP").reduceRegion(reducer=ee.Reducer.median(), geometry=region, scale=30, maxPixels=1e8)
+        return ee.Feature(None, {
+            "image_id": img.get("system:index"),
+            "time_ms": img.get("system:time_start"),
+            "datetime": ee.Date(img.get("system:time_start")).format("YYYY-MM-dd'T'HH:mm", "Asia/Bangkok"),
+            "spacecraft": img.get("SPACECRAFT_ID"),
+            "cloud_cover": img.get("CLOUD_COVER"),
+            "temp_c": at.get("TEMP_mean"),
+            "temp_unc_k": at.get("TEMP_UNC_mean"),
+            "n_px": at.get("TEMP_count"),
+            "pond_median_c": pond.get("TEMP"),
+            "clear_frac": clear_frac,
+        })
+
+    imgs = landsat_collection(collection, start, end, region).sort("system:time_start", False).limit(limit)
+    feats = ee.FeatureCollection(imgs.map(to_feature)).getInfo()["features"]
+    out = []
+    for f in feats:
+        p = f["properties"]
+        t = p.get("temp_c")
+        out.append({
+            "image_id": p["image_id"],
+            "datetime": p["datetime"],
+            "time_ms": p["time_ms"],
+            "spacecraft": (p.get("spacecraft") or "").replace("LANDSAT_", "Landsat "),
+            "cloud_cover": round(p.get("cloud_cover") or 0, 1),
+            "temp_c": None if t is None else round(t, 2),
+            "temp_unc_k": None if p.get("temp_unc_k") is None else round(p["temp_unc_k"], 2),
+            "n_px": int(p.get("n_px") or 0),
+            "pond_median_c": None if p.get("pond_median_c") is None else round(p["pond_median_c"], 2),
+            "clear_frac": round(p.get("clear_frac") or 0, 3),
+            "has_data": t is not None,
+        })
+    return out
+
+
+def fetch_landsat_range(site: config.Site, start: str, end: str) -> list[dict]:
+    s0 = max(dt.date.fromisoformat(start), dt.date.fromisoformat(LANDSAT_FIRST_DATE))
+    e0 = dt.date.fromisoformat(end)
+    out: list[dict] = []
+    for y in range(s0.year, e0.year + 1):
+        a = max(s0, dt.date(y, 1, 1))
+        b = min(e0, dt.date(y + 1, 1, 1))
+        if a >= b:
+            continue
+        got = fetch_landsat(site, a.isoformat(), b.isoformat())
+        log.info("[%s] Landsat %s → %s: %d ภาพ", site.slug, a, b, len(got))
+        out += got
+    return out
+
+
 # ---------- ภาพ PNG ซ้อนแผนที่ ----------
 def overlay_path(site: config.Site, image_id: str, kind: str):
     return site.overlay_dir / f"{image_id}_{kind}_{config.aoi_key(site)}.png"
@@ -228,6 +348,8 @@ def valid_overlays(site: config.Site, overlays: dict | None) -> dict:
 
 def make_overlay(site: config.Site, image_id: str, kind: str) -> str:
     """สร้าง PNG ของ AOI (ถ้ายังไม่มี) แล้วคืน URL สำหรับหน้าเว็บ"""
+    if is_landsat_id(image_id):
+        return make_landsat_overlay(site, image_id, kind)
     if kind not in VIS:
         raise ValueError("kind ต้องเป็น " + " / ".join(VIS))
     path = overlay_path(site, image_id, kind)
@@ -248,6 +370,26 @@ def make_overlay(site: config.Site, image_id: str, kind: str) -> str:
         url = vis_img.getThumbURL(
             {"region": region, "dimensions": 1024, "format": "png", "crs": "EPSG:4326"}
         )
+        r = requests.get(url, timeout=180)
+        r.raise_for_status()
+        path.write_bytes(r.content)
+    return f"{site.overlay_url_prefix}/{path.name}"
+
+
+def make_landsat_overlay(site: config.Site, image_id: str, kind: str) -> str:
+    """ภาพซ้อนของ Landsat: lst = อุณหภูมิผิวน้ำ (°C, เฉพาะพิกเซลน้ำในสระ) · truecolor = สีจริง"""
+    if kind not in LANDSAT_KINDS:
+        raise ValueError("ภาพ Landsat ใช้ได้เฉพาะ " + " / ".join(LANDSAT_KINDS))
+    path = overlay_path(site, image_id, kind)
+    if not path.exists():
+        init()
+        raw = _landsat_by_id(image_id)
+        if kind == "truecolor":
+            vis_img = raw.select(LANDSAT_TRUECOLOR["bands"]).multiply(0.0000275).add(-0.2).visualize(**LANDSAT_TRUECOLOR)
+        else:
+            vis_img = landsat_prepare(raw, aoi(site)).visualize(**VIS_LST)
+        region = ee.Geometry.Rectangle(config.aoi_bbox(site), "EPSG:4326", False)
+        url = vis_img.getThumbURL({"region": region, "dimensions": 512, "format": "png", "crs": "EPSG:4326"})
         r = requests.get(url, timeout=180)
         r.raise_for_status()
         path.write_bytes(r.content)
@@ -288,6 +430,17 @@ def refresh(site: config.Site | None = None, days: int | None = None, start: str
     scenes.sort(key=lambda s: s["time_ms"], reverse=True)  # สร้างภาพซ้อนอัตโนมัติให้ภาพใหม่ก่อน
 
     store = load_store(site)
+    # Landsat (อุณหภูมิ) — พังได้โดยไม่กระทบ Sentinel-2
+    landsat_old = {clean_landsat_id(x["image_id"]): {**x, "image_id": clean_landsat_id(x["image_id"])}
+                   for x in store.get("landsat", [])}
+    landsat_new = 0
+    try:
+        log.info("[%s] Fetching Landsat 8/9 %s → %s", site.slug, start_d, end)
+        for x in fetch_landsat_range(site, start_d.isoformat(), end.isoformat()):
+            landsat_new += x["image_id"] not in landsat_old
+            landsat_old[x["image_id"]] = x
+    except Exception as e:
+        log.warning("[%s] Landsat failed: %s", site.slug, e)
     old = {s["image_id"]: s for s in store.get("scenes", [])}
     made = 0
     for s in scenes:
@@ -313,7 +466,9 @@ def refresh(site: config.Site | None = None, days: int | None = None, start: str
         "aoi_key": config.aoi_key(site),
         "buoy": {"lon": site.buoy_lon, "lat": site.buoy_lat},
         "scenes": merged,
+        "landsat": sorted(landsat_old.values(), key=lambda x: x["time_ms"], reverse=True),
     }
     save_store(site, store)
     return {"site": site.slug, "fetched": len(scenes), "new_overlays": made, "total": len(merged),
-            "first": merged[-1]["datetime"] if merged else None}
+            "first": merged[-1]["datetime"] if merged else None,
+            "landsat_total": len(landsat_old), "landsat_new": landsat_new}

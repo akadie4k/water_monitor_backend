@@ -13,6 +13,10 @@
   Chl-a = 14.039 + 86.115·NDCI + 194.325·NDCI²
   สูตรนี้พัฒนาจากน้ำชายฝั่ง/ปากแม่น้ำด้วย MERIS ความคลาดเคลื่อนในสระเล็กอาจสูงมาก
 
+ออกซิเจนละลายน้ำอิ่มตัว (mg/L): Benson & Krause (1984) Limnol. Oceanogr. 29(3):620–632; APHA 4500-O
+  ln DO_sat = −139.34411 + 1.575701e5/T − 6.642308e7/T² + 1.243800e10/T³ − 8.621949e11/T⁴  (T เป็นเคลวิน)
+  เป็น "เพดาน" ที่น้ำอุณหภูมินั้นรับได้ (น้ำจืด 1 บรรยากาศ) ไม่ใช่ค่า DO จริง
+
 ข้อจำกัด: ใช้ surface reflectance ของ Sentinel-2 L2A (Sen2Cor) แทน water-leaving reflectance
 และพิกเซลใกล้ตลิ่งอาจปนแสงจากต้นไม้ (adjacency effect) ทำให้ค่าสูงเกินจริง
 """
@@ -77,3 +81,57 @@ def add_bands(ee, prepared):
     x = prepared.select("NDCI")
     chla = x.multiply(x).multiply(CHLA[2]).add(x.multiply(CHLA[1])).add(CHLA[0]).max(0).rename("CHLA")
     return prepared.addBands([turb, chla])
+
+
+# ---------- ออกซิเจนอิ่มตัว ----------
+def do_sat_mgl(temp_c: float | None) -> float | None:
+    """DO อิ่มตัว (mg/L) ของน้ำจืดที่ 1 atm — Benson & Krause (1984)"""
+    if temp_c is None or not (0 <= temp_c <= 40):
+        return None
+    import math
+    t = temp_c + 273.15
+    ln = (-139.34411 + 1.575701e5 / t - 6.642308e7 / t**2
+          + 1.243800e10 / t**3 - 8.621949e11 / t**4)
+    return math.exp(ln)
+
+
+def do_percent_sat(do_mgl: float | None, temp_c: float | None) -> float | None:
+    sat = do_sat_mgl(temp_c)
+    if do_mgl is None or not sat:
+        return None
+    return do_mgl / sat * 100
+
+
+# ---------- ปรับเทียบกับทุ่น: y_ทุ่น = a + b·x_ดาวเทียม (กำลังสองน้อยที่สุด) ----------
+def fit_linear(xs: list[float], ys: list[float]) -> dict:
+    n = len(xs)
+    if n < 3:
+        raise ValueError("ต้องมีคู่ข้อมูลอย่างน้อย 3 คู่")
+    mx, my = sum(xs) / n, sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    if sxx == 0:
+        raise ValueError("ค่าจากดาวเทียมเท่ากันทุกคู่ หาความชันไม่ได้")
+    b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx
+    a = my - b * mx
+    pred = [a + b * x for x in xs]
+    return {"a": a, "b": b, "n": n, **metrics(ys, pred)}
+
+
+def apply_linear(x: float | None, cal: dict | None) -> float | None:
+    if x is None or not cal:
+        return x
+    return cal["a"] + cal["b"] * x
+
+
+# ---------- ตัวชี้วัดความแม่นยำ (Chai & Draxler 2014) ----------
+def metrics(y: list[float], yhat: list[float]) -> dict:
+    n = len(y)
+    if n == 0:
+        return {"rmse": None, "mae": None, "r2": None}
+    err = [a - b for a, b in zip(y, yhat)]
+    rmse = (sum(e * e for e in err) / n) ** 0.5
+    mae = sum(abs(e) for e in err) / n
+    my = sum(y) / n
+    sst = sum((v - my) ** 2 for v in y)
+    r2 = 1 - sum(e * e for e in err) / sst if sst > 0 else None
+    return {"rmse": rmse, "mae": mae, "r2": r2}
