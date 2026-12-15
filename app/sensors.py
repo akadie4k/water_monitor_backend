@@ -25,7 +25,10 @@ SENSOR_KEYS = ("temp", "ph", "do", "turbidity", "tds")
 UNITS = {"temp": "°C", "ph": "", "do": "mg/L", "turbidity": "FNU", "tds": "mg/L"}
 DIGITS = {"temp": 1, "ph": 2, "do": 2, "turbidity": 1, "tds": 0}
 # ข้อมูลขาเข้าของ Random Forest (ตามเอกสาร: ρB2…ρB8A, NDCI, T, Tw, DOY — Tw ใส่เมื่อมี Landsat)
-RF_FEATURES = ["B2", "B3", "B4", "B5", "B8", "B8A", "NDCI", "T", "DOY"]
+# ชุดใหม่ (15 ธ.ค. 2026): แบนด์ S2 ครบ 10 แบนด์ + ดัชนี — แนว Shi et al. 2024 (แบนด์ตรง) + Beal et al. 2024 (red-edge/NDCI)
+RF_FEATURES = ["B2", "B3", "B4", "B5", "B6", "B7", "B8", "B8A", "B11", "B12", "NDCI", "NDTI", "T", "DOY"]
+# RF แหล่งที่สอง: Landsat 8/9 OLI (ไม่มีแบนด์ red-edge จึงไม่มี NDCI) + อุณหภูมิน้ำ Tw จากแบนด์ความร้อนภาพเดียวกัน
+LANDSAT_RF_FEATURES = ["SR_B1", "SR_B2", "SR_B3", "SR_B4", "SR_B5", "SR_B6", "SR_B7", "NDTI", "Tw", "DOY"]
 MIN_PAIRS = 10  # คู่ข้อมูลขั้นต่ำก่อนเทรน RF
 # เกณฑ์ก่อน "แสดง" ค่าจาก RF บนหน้าเว็บ (pH/TDS/DO ไม่มีผลต่อแสงโดยตรง ความสัมพันธ์อาจอ่อน)
 SHOW_MIN_PAIRS = 20
@@ -72,8 +75,44 @@ def features(scene: dict) -> dict:
     b = scene.get("buoy") or {}
     t = estimates.turbidity_fnu(b.get("B4"), b.get("B8A"))
     day = dt.date.fromisoformat(scene["datetime"][:10])
-    return {**{k: b.get(k) for k in ("B2", "B3", "B4", "B5", "B8", "B8A", "NDCI")},
-            "T": t, "DOY": day.timetuple().tm_yday}
+    keys = ("B2", "B3", "B4", "B5", "B6", "B7", "B8", "B8A", "B11", "B12", "NDCI", "NDTI")
+    return {**{k: b.get(k) for k in keys}, "T": t, "DOY": day.timetuple().tm_yday}
+
+
+def landsat_features(x: dict) -> dict:
+    """ข้อมูลขาเข้าของโมเดล Landsat จากค่าที่จุดทุ่น (None ถ้าเมฆบัง / ไม่มีอุณหภูมิ)"""
+    sr = x.get("sr") or {}
+    day = dt.date.fromisoformat(x["datetime"][:10])
+    tw = x.get("temp_c") if landsat_qc(x) is None else None
+    return {**{k: sr.get(k) for k in LANDSAT_RF_FEATURES[:8]}, "Tw": tw, "DOY": day.timetuple().tm_yday}
+
+
+def landsat_rf(site: config.Site, x: dict, cal: dict | None = None) -> dict:
+    """DO / pH / TDS จาก RF ที่เทรนด้วยภาพ Landsat (เฉพาะโมเดลที่ผ่านเกณฑ์และมีข้อมูลครบ)"""
+    cal = cal if cal is not None else load_calibration(site)
+    lcal = {"models": cal.get("models_landsat") or {}}
+    if not lcal["models"] or not x.get("sr_has_data"):
+        return {}
+    f = landsat_features(x)
+    out = {}
+    for key in ("do", "ph", "tds"):
+        model, meta = _model(site, lcal, key)
+        if model is None or not passes_gate(meta):
+            continue
+        row = [f.get(k) for k in meta.get("features", LANDSAT_RF_FEATURES)]
+        if all(v is not None for v in row):
+            out[key] = {"value": _round(key, float(model.predict([row])[0])), "unit": UNITS[key],
+                        "status": "model", "method": "rf_landsat",
+                        "fit": _fit(meta)}
+    return out
+
+
+# ค่าความแม่นยำที่ส่งให้หน้าเว็บพร้อมค่าทำนาย
+FIT_KEYS = ("n", "rmse", "mae", "r2", "algo", "r2_std", "baseline_rmse", "holdout", "cv")
+
+
+def _fit(meta: dict) -> dict:
+    return {k: meta.get(k) for k in FIT_KEYS}
 
 
 def _round(key: str, v: float | None) -> float | None:
@@ -177,19 +216,19 @@ def estimate(site: config.Site, scene: dict, cal: dict | None = None, temp_c: fl
             out[key] = _pending(key, "quality",
                                 f"โมเดลยังไม่ผ่านเกณฑ์ (R² {'–' if r2 is None else round(r2, 2)} จาก {meta.get('n', 0)} คู่ "
                                 f"ต้อง R² ≥ {SHOW_MIN_R2} และ ≥ {SHOW_MIN_PAIRS} คู่)", "rf")
-            out[key]["fit"] = {k: meta.get(k) for k in ("n", "rmse", "mae", "r2")}
+            out[key]["fit"] = _fit(meta)
             continue
         if model is not None and has_px:
             feats = meta.get("features", RF_FEATURES)
             row = [x.get(f) for f in feats]
             if all(v is not None for v in row):
                 out[key] = {"value": _round(key, float(model.predict([row])[0])), "unit": UNITS[key],
-                            "status": "model", "method": "rf", "fit": {k: meta.get(k) for k in ("n", "rmse", "mae", "r2")}}
+                            "status": "model", "method": "rf", "fit": _fit(meta)}
                 continue
         if not has_px and model is not None:
             out[key] = _pending(key, "cloud", "เมฆบังจุดทุ่นในภาพนี้", "rf")
         else:
-            n = (cal.get("pairs") or 0)
+            n = cal.get("pairs_model", cal.get("pairs")) or 0
             out[key] = _pending(key, "buoy",
                                 f"ต้องมีคู่ข้อมูลดาวเทียม–ทุ่นอย่างน้อย {MIN_PAIRS} คู่ (ตอนนี้มี {n})", "rf")
 
@@ -208,8 +247,13 @@ def summary(site: config.Site) -> dict:
         "updated_at": cal.get("updated_at"),
         "window_hours": cal.get("window_hours", 3),
         "linear": cal.get("linear") or {},
-        "models": {k: {kk: v.get(kk) for kk in ("n", "rmse", "mae", "r2", "features")}
-                   for k, v in (cal.get("models") or {}).items()},
+        # คู่ที่ใช้เทรน DO/pH/TDS (ช่วงจับคู่แคบกว่า pairs)
+        "pairs_model": cal.get("pairs_model", cal.get("pairs", 0)),
+        "window_model_hours": cal.get("window_model_hours", 0.5),
+        "models": {k: {**_fit(v), "features": v.get("features")} for k, v in (cal.get("models") or {}).items()},
+        "models_landsat": {k: {**_fit(v), "features": v.get("features")}
+                           for k, v in (cal.get("models_landsat") or {}).items()},
+        "pairs_landsat": cal.get("pairs_landsat", 0),
         "min_pairs": MIN_PAIRS,
         "gate": {"min_pairs": SHOW_MIN_PAIRS, "min_r2": SHOW_MIN_R2},
     }

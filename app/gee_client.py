@@ -27,7 +27,8 @@ log = logging.getLogger(__name__)
 
 S2_COLLECTION = "COPERNICUS/S2_SR_HARMONIZED"
 CSP_COLLECTION = "GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED"
-BANDS = ["B2", "B3", "B4", "B5", "B8", "B8A", "B11"]
+# B6/B7 = red-edge (ไวต่อคลอโรฟิลล์, แนว Beal 2024) · B12 = SWIR2 (ตรวจแสงสะท้อน/ใช้เป็น feature)
+BANDS = ["B2", "B3", "B4", "B5", "B6", "B7", "B8", "B8A", "B11", "B12"]
 INDICES = ["NDWI", "NDTI", "NDCI", "B8A_B3"]
 IMAGE_ID_RE = re.compile(r"^[0-9A-Z_]{10,80}$")
 
@@ -220,11 +221,17 @@ def fetch_range(site: config.Site, start: str, end: str) -> list[dict]:
 # USGS Landsat Collection 2 Level-2:
 #   ST_B10 → K = DN × 0.00341802 + 149.0 → °C = K − 273.15
 #   SR_Bx  → ρ = DN × 0.0000275 − 0.2 (ใช้ทำหน้ากากน้ำ NDWI = (B3 − B5)/(B3 + B5))
+#   SR_B1–SR_B7 เก็บค่าที่จุดทุ่นไว้เป็นข้อมูลขาเข้า Random Forest แหล่งที่สอง
+#   (แนวทาง Guo et al. 2021; Fishpond GBA, Remote Sensing 2025 17(13):2277 — RF + Landsat 8/9 OLI)
+#   PROCESSING_LEVEL = L2SR → ภาพมีแต่ SR ไม่มีอุณหภูมิ (ST ว่าง)
 #   QA_PIXEL บิต 1 dilated cloud, 2 cirrus, 3 cloud, 4 cloud shadow → ตัดทิ้ง
 #   ST_QA = ความไม่แน่นอนของอุณหภูมิ (K × 0.01)
 LANDSAT_COLLECTIONS = ["LANDSAT/LC08/C02/T1_L2", "LANDSAT/LC09/C02/T1_L2"]
 LANDSAT_FIRST_DATE = "2013-03-18"
 LANDSAT_BUFFER_M = 45  # ≈ 3×3 พิกเซล 30 ม. รอบทุ่น (แบนด์ความร้อนจริงหยาบ 100 ม.)
+# B1 coastal/aerosol 443 · B2 blue 482 · B3 green 561 · B4 red 655 · B5 NIR 865 · B6 SWIR1 1609 · B7 SWIR2 2201 nm
+LANDSAT_SR_BANDS = ["SR_B1", "SR_B2", "SR_B3", "SR_B4", "SR_B5", "SR_B6", "SR_B7"]
+LANDSAT_SR_INDICES = ["NDWI", "NDTI"]
 
 
 LANDSAT_ID_RE = re.compile(r"^LC0[89]_\d{6}_\d{8}$")
@@ -254,12 +261,13 @@ def _landsat_by_id(image_id: str) -> ee.Image:
 def landsat_prepare(img: ee.Image, region: ee.Geometry) -> ee.Image:
     qa = img.select("QA_PIXEL")
     cloudy = qa.bitwiseAnd(0b11110).neq(0)  # บิต 1–4
-    sr = img.select(["SR_B3", "SR_B5"]).multiply(0.0000275).add(-0.2)
+    sr = img.select(LANDSAT_SR_BANDS).multiply(0.0000275).add(-0.2)
     ndwi = sr.normalizedDifference(["SR_B3", "SR_B5"]).rename("NDWI")
+    ndti = sr.normalizedDifference(["SR_B4", "SR_B3"]).rename("NDTI")
     temp = img.select("ST_B10").multiply(0.00341802).add(149.0).subtract(273.15).rename("TEMP")
     unc = img.select("ST_QA").multiply(0.01).rename("TEMP_UNC")
     water = ndwi.gt(config.NDWI_MIN).And(cloudy.Not())
-    return temp.addBands([unc, ndwi]).updateMask(water).clip(region)
+    return temp.addBands([unc, ndwi, ndti, sr]).updateMask(water).clip(region)
 
 
 def fetch_landsat(site: config.Site, start: str, end: str, limit: int = 200) -> list[dict]:
@@ -282,6 +290,10 @@ def _fetch_landsat_one(site: config.Site, collection: str, start: str, end: str,
             reducer=ee.Reducer.mean().combine(ee.Reducer.count(), sharedInputs=True),
             geometry=point, scale=30, maxPixels=1e6)
         pond = prep.select("TEMP").reduceRegion(reducer=ee.Reducer.median(), geometry=region, scale=30, maxPixels=1e8)
+        srb = prep.select(LANDSAT_SR_BANDS + LANDSAT_SR_INDICES).reduceRegion(
+            reducer=ee.Reducer.mean(), geometry=point, scale=30, maxPixels=1e6)
+        sr_n = prep.select("SR_B4").reduceRegion(
+            reducer=ee.Reducer.count(), geometry=point, scale=30, maxPixels=1e6).get("SR_B4")
         return ee.Feature(None, {
             "image_id": img.get("system:index"),
             "time_ms": img.get("system:time_start"),
@@ -293,6 +305,9 @@ def _fetch_landsat_one(site: config.Site, collection: str, start: str, end: str,
             "n_px": at.get("TEMP_count"),
             "pond_median_c": pond.get("TEMP"),
             "clear_frac": clear_frac,
+            "processing_level": img.get("PROCESSING_LEVEL"),
+            "sr": srb,
+            "sr_n_px": sr_n,
         })
 
     imgs = landsat_collection(collection, start, end, region).sort("system:time_start", False).limit(limit)
@@ -313,8 +328,18 @@ def _fetch_landsat_one(site: config.Site, collection: str, start: str, end: str,
             "pond_median_c": None if p.get("pond_median_c") is None else round(p["pond_median_c"], 2),
             "clear_frac": round(p.get("clear_frac") or 0, 3),
             "has_data": t is not None,
+            "processing_level": p.get("processing_level"),
+            "sr": _round_sr(p.get("sr")),
+            "sr_n_px": int(p.get("sr_n_px") or 0),
+            "sr_has_data": (p.get("sr") or {}).get("SR_B4") is not None,
         })
     return out
+
+
+def _round_sr(d: dict | None) -> dict:
+    """ค่าสะท้อนผิวน้ำที่จุดทุ่น (ไม่มีหน่วย) — None ถ้าเมฆบัง"""
+    d = d or {}
+    return {k: None if d.get(k) is None else round(d[k], 5) for k in LANDSAT_SR_BANDS + LANDSAT_SR_INDICES}
 
 
 def fetch_landsat_range(site: config.Site, start: str, end: str) -> list[dict]:

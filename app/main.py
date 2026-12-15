@@ -139,6 +139,8 @@ def landsat_scenes(site: config.Site) -> list[dict]:
             est["turbidity"].update(needs="cloud", note=f"ไม่มีภาพ Sentinel-2 ที่เห็นจุดทุ่นภายใน ±{sensors.LANDSAT_MAX_DAYS} วัน")
         if qc:
             est["temp"].update(needs="cloud", note=qc)
+        for k, v in sensors.landsat_rf(site, x, cal).items():  # DO/pH/TDS จากแบนด์ SR ของภาพ Landsat นี้เอง
+            est[k] = {**v, **({"do_sat": est[k].get("do_sat")} if k == "do" else {})}
         out.append({
             "source": "landsat",
             "image_id": x["image_id"],
@@ -148,7 +150,8 @@ def landsat_scenes(site: config.Site) -> list[dict]:
             "tile": x.get("spacecraft") or "Landsat",
             "clear_frac": x.get("clear_frac", 1.0 if x.get("has_data") else 0.0),
             "water_px": x.get("n_px", 0),
-            "buoy": {"TEMP": x.get("temp_c"), "TEMP_POND": x.get("pond_median_c"), "TEMP_UNC": x.get("temp_unc_k")},
+            "buoy": {"TEMP": x.get("temp_c"), "TEMP_POND": x.get("pond_median_c"), "TEMP_UNC": x.get("temp_unc_k"),
+                     **(x.get("sr") or {})},
             "buoy_has_data": qc is None,
             "qc_note": qc,
             "sensors": est,
