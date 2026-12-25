@@ -1,0 +1,31 @@
+services:
+  backend:
+    build: .
+    container_name: water-backend
+    restart: unless-stopped
+    # ให้ตรงกับผลของคำสั่ง id -u และ id -g บนเซิร์ฟเวอร์
+    user: "1000:1000"
+    # เปิดให้เฉพาะในเครื่อง คนข้างนอกต้องเข้าผ่าน nginx
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      TZ: Asia/Bangkok
+      HOME: /tmp
+    # คีย์ .env และข้อมูลอยู่นอก image เสมอ (ไม่อยู่ใน git ต้องส่งขึ้นเซิร์ฟเวอร์เอง)
+    volumes:
+      - ./data:/app/data
+      - ./config:/app/config:ro
+      - ./keys:/app/keys:ro
+      - ./.env:/app/.env:ro
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
